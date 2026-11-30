@@ -11,7 +11,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, urlparse
 
-from . import clock, db, monitor, notify
+from . import analysis, clock, db, monitor, notify, weather
 from .auth import COOKIE, SESSION_DAYS, Auth, parse_cookies
 from .goodwe import GoodWeError
 from .sync import GoodWeSync
@@ -28,6 +28,7 @@ class App:
         self.lock = threading.Lock()
         self.sync = GoodWeSync.from_env(self.conn, self.lock)
         self.auth = Auth.from_env(self.conn)
+        self.weather = weather.WeatherService(self.conn, self.lock)
         self.routes = [
             ("GET", r"/api/stations", self.stations_list),
             ("POST", r"/api/stations", self.stations_create),
@@ -46,6 +47,13 @@ class App:
             ("GET", r"/api/stats/yearly", self.stats_yearly),
             ("POST", r"/api/demo", self.demo),
             ("GET", r"/api/monitor", self.monitor_overview),
+            ("GET", r"/api/analysis", self.analysis_get),
+            ("GET", r"/api/maintenance", self.maintenance_list),
+            ("POST", r"/api/maintenance", self.maintenance_add),
+            ("DELETE", r"/api/maintenance/(\d+)", self.maintenance_delete),
+            ("GET", r"/api/weather/geocode", self.sync_weather_geocode),
+            ("PUT", r"/api/weather/location", self.weather_location),
+            ("POST", r"/api/weather/refresh", self.sync_weather_refresh),
             ("GET", r"/api/alarms", self.alarms_list),
             ("GET", r"/api/export/report", self.export_report),
             ("GET", r"/api/notify", self.notify_get),
@@ -116,6 +124,40 @@ class App:
 
     def demo(self, q, body):
         return 201, db.generate_demo(self.conn)
+
+    def analysis_get(self, q, body):
+        perf = analysis.analyze(self.conn)
+        fc = analysis.forecast(self.conn, perf=perf)
+        return 200, {"performance": perf, "forecast": fc, "weather": {
+            "location": weather.default_location(self.conn),
+            "updated": db.get_setting(self.conn, "weather_updated", ""),
+            "error": db.get_setting(self.conn, "weather_error", ""),
+        }}
+
+    def maintenance_list(self, q, body):
+        return 200, analysis.list_maintenance(self.conn, _sid(q))
+
+    def maintenance_add(self, q, body):
+        n = analysis.add_maintenance(self.conn, body.get("station_ids"), body.get("day"),
+                                     body.get("kind") or "清洗", body.get("note"))
+        return 201, {"added": n}
+
+    def maintenance_delete(self, q, body, mid):
+        return (200, {"ok": True}) if analysis.delete_maintenance(self.conn, int(mid)) else (404, {"error": "记录不存在"})
+
+    def sync_weather_geocode(self, q, body):
+        try:
+            return 200, weather.geocode(q.get("q"))
+        except weather.WeatherError as e:
+            return 502, {"error": str(e)}
+
+    def weather_location(self, q, body):
+        loc = weather.set_default_location(self.conn, body.get("lat"), body.get("lon"), body.get("name"))
+        self.weather.poke()
+        return 200, loc
+
+    def sync_weather_refresh(self, q, body):
+        return 200, self.weather.refresh_now()
 
     def monitor_overview(self, q, body):
         return 200, monitor.overview(self.conn)
@@ -338,6 +380,7 @@ def main():
                          "如确需无密码开放，请加 --allow-no-password")
     print("登录密码保护：" + ("已开启" if app.auth.enabled else "未开启（仅本机可访问）"))
     httpd = ThreadingHTTPServer((args.host, args.port), make_handler(app))
+    app.weather.start()
     if app.sync.client:
         print(f"固德威自动同步已开启，每 {app.sync.status['interval_min']} 分钟一次")
         app.sync.start()

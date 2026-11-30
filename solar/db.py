@@ -34,6 +34,15 @@ CREATE TABLE IF NOT EXISTS generation (
     UNIQUE(station_id, day)
 );
 CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value TEXT);
+CREATE TABLE IF NOT EXISTS maintenance (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    station_id INTEGER NOT NULL REFERENCES stations(id) ON DELETE CASCADE,
+    day TEXT NOT NULL,
+    kind TEXT NOT NULL DEFAULT '清洗',     -- 清洗 / 检修 / 其他
+    note TEXT DEFAULT '',
+    created TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_maint_station ON maintenance(station_id, kind, day);
 CREATE TABLE IF NOT EXISTS alarms (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     warning_id TEXT NOT NULL UNIQUE,
@@ -88,7 +97,8 @@ CREATE TRIGGER IF NOT EXISTS trg_gen_upd AFTER UPDATE OF station_id, day, kwh ON
 END;
 """
 
-STATION_FIELDS = ("name", "capacity_kwp", "location", "commission_date", "price", "notes", "goodwe_station_id")
+STATION_FIELDS = ("name", "capacity_kwp", "location", "commission_date", "price", "notes", "goodwe_station_id",
+                  "lat", "lon")
 
 
 class ValidationError(ValueError):
@@ -101,6 +111,8 @@ def connect(path):
     conn.execute("PRAGMA foreign_keys = ON")
     conn.executescript(SCHEMA)
     _migrate(conn)
+    from . import weather
+    weather.ensure_schema(conn)
     if not conn.execute("SELECT 1 FROM sqlite_master WHERE name = 'station_month'").fetchone():
         conn.executescript(ROLLUP_SCHEMA)
         rebuild_rollups(conn)
@@ -129,7 +141,8 @@ def _migrate(conn):
              "status_time": "TEXT",        # 最近一次同步时间
              "status_alerted": "INTEGER DEFAULT 0",  # 已发送的状态提醒：0 无 / 1 离线 / 2 故障
              "offline_streak": "INTEGER DEFAULT 0",  # 连续几次同步处于“白天离线”
-             "backfill_done": "TEXT"}       # 历史补录完成的日期（为空表示还没补录）
+             "backfill_done": "TEXT",       # 历史补录完成的日期（为空表示还没补录）
+             "lat": "REAL", "lon": "REAL"}  # 电站坐标（为空则用默认位置），用于天气
     with conn:
         for col, typ in added.items():
             if col not in cols:
@@ -177,6 +190,16 @@ def _clean_station(data, partial=False):
                 raise ValidationError(f"{key} 不能为负数")
         elif key == "commission_date" and val:
             val = _parse_day(val)
+        elif key in ("lat", "lon"):
+            if val in (None, ""):
+                val = None
+            else:
+                try:
+                    val = float(val)
+                except (TypeError, ValueError):
+                    raise ValidationError("经纬度必须是数字")
+                if not (-90 <= val <= 90 if key == "lat" else -180 <= val <= 180):
+                    raise ValidationError("经纬度超出范围")
         else:
             val = str(val or "").strip()
         out[key] = val

@@ -24,10 +24,15 @@ class FakePost:
         return {}
 
 
+def _recent(hours_ago=1):
+    from datetime import datetime, timedelta
+    return (datetime.fromisoformat(clock.now_iso()) - timedelta(hours=hours_ago)).strftime("%Y-%m-%d %H:%M:%S")
+
+
 def alarm(wid, gid, active, level="Total_FaultLevel_Fault", name="绝缘阻抗异常"):
     return {"id": wid, "station_id": gid, "station_name": gid, "device_name": "逆变器-1", "device_sn": "SN",
             "code": "1033", "name": name, "level": level, "active": active,
-            "happened": "2026-11-23 09:12:40", "recovered": "" if active else "2026-11-23 10:00:00"}
+            "happened": _recent(), "recovered": "" if active else _recent(0.5)}
 
 
 class NotifyTest(unittest.TestCase):

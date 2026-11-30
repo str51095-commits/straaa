@@ -334,6 +334,24 @@ def daily_report(conn):
         lines.append(f"发电偏低：**{sm['low_eff']}** 座（等效小时低于中位数 {sm['median_hours']} h 的 60%，下方标 ⬇）")
     month_total = sum(r["month_kwh"] or 0 for r in rows)
     lines.append(f"本月累计：{month_total:,.1f} kWh")
+    try:
+        from . import analysis
+        perf = analysis.analyze(conn)
+        fc = analysis.forecast(conn, perf=perf)
+        tmr = fc["days"][1] if len(fc["days"]) > 1 else None
+        if tmr and tmr["kwh"]:
+            lines.append(f"明日预计发电：**{tmr['kwh']:,.0f} kWh**（{tmr['text']}，辐照 {tmr['ghi']:.1f} kWh/m²）")
+        sp = perf["summary"]
+        clean = [r for r in perf["stations"] if r["advice"] == "clean"]
+        fault = [r for r in perf["stations"] if r["advice"] == "fault"]
+        if fault:
+            lines.append("疑似故障：" + "、".join(f"{r['name']}（效率下降 {r['drop']:.0%}）" for r in fault[:10]))
+        if clean:
+            lines.append("建议清洗：" + "、".join(r["name"] for r in clean[:10]))
+        if sp["loss_kwh_day"]:
+            lines.append(f"估算损失：每天约少发 {sp['loss_kwh_day']:,.0f} kWh，近 30 天约 ¥{sp['loss_yuan_30']:,.0f}")
+    except Exception:  # noqa: BLE001 - 分析失败不影响日报
+        pass
     s = db.summary(conn, None)
     lines.append(f"收益：今日 **¥{s['today']['revenue']:,.2f}**，本月 ¥{s['month']['revenue']:,.2f}，"
                  f"上月 ¥{s['last_month']['revenue']:,.2f}，本年 ¥{s['year']['revenue']:,.2f}")

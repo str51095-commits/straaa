@@ -23,6 +23,7 @@
 <nav class="tabs" role="tablist">
   <button class="tab active" data-view="dashboard">概览</button>
   <button class="tab" data-view="monitor">电站监控</button>
+  <button class="tab" data-view="analysis">发电分析</button>
   <button class="tab" data-view="alarms">告警<span class="tab-badge hidden" id="alarmBadge"></span></button>
   <button class="tab" data-view="entry">数据录入</button>
   <button class="tab" data-view="stations">电站管理</button>
@@ -41,6 +42,7 @@
     </div>
 
     <button class="status-strip hidden" id="statusStrip" data-goto="monitor"></button>
+    <button class="status-strip hidden" id="forecastStrip" data-goto="analysis"></button>
     <div class="kpis" id="kpis"></div>
     <div class="kpis revenue" id="revenue"></div>
     <div class="kpis" id="kpisMinor"></div>
@@ -88,6 +90,50 @@
     </div>
     <p class="hint" id="monHint"></p>
     <div class="mon-list" id="monList"></div>
+  </section>
+
+  <!-- 发电分析 -->
+  <section id="view-analysis" class="view">
+    <div class="card" id="fcCard">
+      <div class="card-head"><h2>发电量预测</h2><span class="hint" id="fcUpdated"></span></div>
+      <div id="fcBody"></div>
+    </div>
+    <div class="kpis" id="lossKpis"></div>
+    <p class="banner hidden" id="fleetBanner"></p>
+    <div class="card">
+      <div class="card-head">
+        <h2>电站效率与清洗建议</h2>
+        <button class="btn" id="cleanSelBtn" disabled>记录清洗（已选 0 座）</button>
+      </div>
+      <p class="hint" id="anaHint"></p>
+      <div class="mon-list" id="anaList"></div>
+    </div>
+    <div class="grid-2">
+      <div class="card">
+        <h2>电站位置（用于天气和光照）</h2>
+        <p class="hint" id="locNow"></p>
+        <div class="row-gap loc-search">
+          <input id="locQuery" placeholder="搜索地名，例如：临河、五原、杭锦后旗">
+          <button class="btn" id="locSearchBtn">搜索</button>
+        </div>
+        <div id="locResults" class="loc-results"></div>
+        <details class="table-toggle"><summary>手动填写经纬度</summary>
+          <div class="row-gap" style="margin-top:8px">
+            <input id="locLat" type="number" step="0.0001" placeholder="纬度，如 40.76" style="flex:1">
+            <input id="locLon" type="number" step="0.0001" placeholder="经度，如 107.39" style="flex:1">
+            <button class="btn" id="locSaveBtn">保存</button>
+          </div>
+        </details>
+        <div class="row-gap" style="margin-top:12px">
+          <button class="btn" id="wxRefreshBtn">立即更新天气</button>
+        </div>
+        <p class="hint" id="wxStatus"></p>
+      </div>
+      <div class="card">
+        <h2>清洗 / 检修记录</h2>
+        <div class="table-scroll"><table id="maintTable"></table></div>
+      </div>
+    </div>
   </section>
 
   <!-- 告警 -->
@@ -178,6 +224,10 @@
           <label>地址<input name="location" placeholder="可选"></label>
           <label>并网日期<input type="date" name="commission_date"></label>
           <label>备注<input name="notes" placeholder="可选"></label>
+          <div class="row-gap">
+            <label style="flex:1">纬度（可选）<input type="number" name="lat" step="0.0001" placeholder="默认用统一位置"></label>
+            <label style="flex:1">经度（可选）<input type="number" name="lon" step="0.0001" placeholder="默认用统一位置"></label>
+          </div>
           <label>固德威电站 ID（自动同步用，可选）
             <input name="goodwe_station_id" placeholder="SEMS 网页版电站页面网址中的 ID">
           </label>
@@ -238,6 +288,20 @@
 </main>
 
 <div id="tooltip" class="tooltip hidden" role="status"></div>
+<dialog id="cleanDlg" class="dlg">
+  <form method="dialog" id="cleanForm" class="form">
+    <h2 id="cleanTitle">记录清洗</h2>
+    <label>类型
+      <select name="kind"><option>清洗</option><option>检修</option><option>其他</option></select>
+    </label>
+    <label>日期<input type="date" name="day" required></label>
+    <label>备注<input name="note" placeholder="可选，例如：人工水洗、更换保险丝"></label>
+    <div class="row-gap">
+      <button class="btn primary" value="ok">保存</button>
+      <button class="btn" value="cancel" formnovalidate>取消</button>
+    </div>
+  </form>
+</dialog>
 <div id="toast" class="toast hidden"></div>
 <script src="app.js"></script>
 </body>

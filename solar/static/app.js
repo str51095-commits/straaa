@@ -82,6 +82,7 @@
     $$(".view").forEach(v => v.classList.toggle("active", v.id === "view-" + name));
     if (name === "entry") { loadRecords(); loadSync().catch(() => {}); }
     if (name === "stations") loadNotify().catch(e => toast(e.message, true));
+    if (name === "analysis") loadAnalysis().catch(e => toast(e.message, true));
     if (name === "monitor") loadMonitor().catch(e => toast(e.message, true));
     if (name === "alarms") loadAlarms().catch(e => toast(e.message, true));
   }
@@ -126,7 +127,7 @@
     const f = $("#stationForm");
     f.reset();
     if (!s) f.elements.price.value = state.defaultPrice ?? 0.4;
-    for (const k of ["id", "name", "capacity_kwp", "price", "location", "commission_date", "notes", "goodwe_station_id"]) {
+    for (const k of ["id", "name", "capacity_kwp", "price", "location", "commission_date", "notes", "goodwe_station_id", "lat", "lon"]) {
       if (s && s[k] != null) f.elements[k].value = s[k];
     }
     $("#stationFormTitle").textContent = s ? `编辑电站：${s.name}` : "添加电站";
@@ -456,6 +457,106 @@
     }).join("") : `<p class="hint">${state.alarmActive === "1" ? "当前没有进行中的告警" : "暂无告警记录"}</p>`;
   }
 
+  // ---------- 发电分析 ----------
+  const ADV = { fault: "疑似故障", clean: "建议清洗", observe: "清洗后观察中", ok: "正常", insufficient: "数据不足" };
+  const pct = v => v == null ? "—" : nf(v * 100, 1) + "%";
+  const wday = d => ["周日", "周一", "周二", "周三", "周四", "周五", "周六"][new Date(d + "T00:00:00").getDay()];
+  state.anaSel = new Set();
+
+  async function loadForecastStrip() {
+    const a = state.analysis = await api("/api/analysis");
+    const t = a.forecast.days[1];
+    const strip = $("#forecastStrip");
+    strip.classList.toggle("hidden", !(t && t.kwh));
+    if (t && t.kwh) {
+      const s = a.performance.summary;
+      strip.innerHTML = `<span>明日预计发电 <b>${energyStr(t.kwh)}</b></span><span>${esc(t.text)} · 辐照 ${nf(t.ghi, 2)} kWh/m²</span>` +
+        (s.clean ? `<span class="tag warn">建议清洗 ${s.clean}</span>` : "") + (s.fault ? `<span class="tag crit">疑似故障 ${s.fault}</span>` : "") +
+        `<span class="more">发电分析 ›</span>`;
+    }
+    return a;
+  }
+
+  async function loadAnalysis() {
+    const a = await loadForecastStrip();
+    const perf = a.performance, fc = a.forecast, wx = a.weather;
+    // 预测
+    const t = fc.days[1];
+    if (!wx.location) {
+      $("#fcBody").innerHTML = `<p class="hint">请先在下方「电站位置」中设置电站所在地，平台会自动获取天气和光照数据，预测明天的发电量。</p>`;
+    } else if (!t || t.kwh == null) {
+      $("#fcBody").innerHTML = `<p class="hint">${wx.error ? "天气数据获取失败：" + esc(wx.error) : "正在获取天气数据，或者还需要几天的发电数据来计算系统效率。"}</p>`;
+    } else {
+      const acc = fc.accuracy;
+      $("#fcBody").innerHTML = `<div class="fc-main"><span class="big">${energy(t.kwh)[0]}<small>${energy(t.kwh)[1]}</small></span>
+          <span>明天（${t.date.slice(5)} ${wday(t.date)}）· ${esc(t.text)} · ${nf(t.tmin, 0)}～${nf(t.tmax, 0)}℃ · 辐照 ${nf(t.ghi, 2)} kWh/m²</span></div>
+        <div class="fc-days">${fc.days.map((d, i) => `<div class="fc-day"><div class="d">${i === 0 ? "今天" : i === 1 ? "明天" : d.date.slice(5) + " " + wday(d.date)}</div>
+          <div class="w">${esc(d.text || "—")}</div><div class="k">${d.kwh == null ? "—" : energyStr(d.kwh)}</div>
+          <div class="d">${d.ghi == null ? "" : nf(d.ghi, 2) + " kWh/m²"}</div></div>`).join("")}</div>
+        <p class="hint" style="margin-top:8px">按各电站近 30 天系统效率 × 预报辐照量计算；下雪覆盖组件时会偏高。${acc.median_abs_error != null ? `近 ${acc.days.length} 天预测误差中位数 ${pct(acc.median_abs_error)}。` : ""}</p>`;
+    }
+    $("#fcUpdated").textContent = wx.updated ? "天气更新于 " + wx.updated.slice(5, 16).replace("T", " ") : "";
+    // 损失汇总
+    const s = perf.summary;
+    $("#lossKpis").innerHTML =
+      `<div class="kpi"><div class="label">近 30 天估算损失</div><div class="value">${energy(s.loss_kwh_30)[0]}<small>${energy(s.loss_kwh_30)[1]}</small></div><div class="sub">约 ¥${nf(s.loss_yuan_30, 0)}</div></div>` +
+      `<div class="kpi"><div class="label">当前每天少发</div><div class="value">${nf(s.loss_kwh_day, 0)}<small>kWh</small></div><div class="sub">约 ¥${nf(perf.stations.reduce((t, r) => t + r.loss_kwh_day * r.price, 0), 0)}/天</div></div>` +
+      `<div class="kpi"><div class="label">建议清洗</div><div class="value">${s.clean}<small>座</small></div><div class="sub">效率比基准下降 7% 以上</div></div>` +
+      `<div class="kpi"><div class="label">疑似故障</div><div class="value">${s.fault}<small>座</small></div><div class="sub">下降 25% 以上或一周内突降</div></div>`;
+    const fp = perf.fleet_pr;
+    $("#fleetBanner").classList.toggle("hidden", !(fp && fp.drop >= 0.08));
+    if (fp && fp.drop >= 0.08) $("#fleetBanner").innerHTML = `⚠️ 所有电站的整体系统效率最近一周比之前下降了 <b>${pct(fp.drop)}</b>（扣除天气影响后），可能是整体积灰或积雪覆盖，建议安排巡查。`;
+    $("#anaHint").textContent = perf.method === "fleet"
+      ? "效率指数 = 电站单位容量发电量 ÷ 当天所有电站的中位数，不受阴天、下雪影响。基准为最近 60 天（或上次清洗以来）的水平，当前为最近 7 天。"
+      : perf.method === "pr" ? "电站较少，按系统效率（扣除天气影响）判断。" : "需要至少 3 座电站的连续发电数据，或设置电站位置获取光照数据后才能分析。";
+    $("#anaList").innerHTML = perf.stations.map(r => `<div class="mon-card ana-card">
+        <input type="checkbox" class="sel" data-sel="${r.id}" ${state.anaSel.has(String(r.id)) ? "checked" : ""} aria-label="选择 ${esc(r.name)}">
+        <div class="top"><span class="st adv-${r.advice}">${ADV[r.advice]}</span><span class="name">${esc(r.name)}</span></div>
+        <div class="grid">
+          <div><div class="k">效率变化</div><div class="v">${r.drop == null ? "—" : (r.drop > 0 ? "▼ " : "▲ ") + pct(Math.abs(r.drop))}</div></div>
+          <div><div class="k">每天少发</div><div class="v">${r.loss_kwh_day ? nf(r.loss_kwh_day, 1) + " kWh" : "—"}</div></div>
+          <div><div class="k">近30天损失</div><div class="v">${r.loss_kwh_30 ? "¥" + nf(r.loss_yuan_30, 0) : "—"}</div></div>
+          <div><div class="k">系统效率 PR</div><div class="v">${r.pr == null ? "—" : pct(r.pr)}</div></div>
+        </div>
+        <div class="foot"><span>${nf(r.capacity_kwp, 2)} kWp</span>${r.last_clean ? `<span>上次清洗 ${esc(r.last_clean)}</span>` : "<span>无清洗记录</span>"}
+          ${r.clean_gain != null ? `<span>清洗后效率 ${r.clean_gain >= 0 ? "提升" : "下降"} ${pct(Math.abs(r.clean_gain))}</span>` : ""}
+          ${r.loss_kwh_30 ? `<span>近30天少发 ${energyStr(r.loss_kwh_30)}</span>` : ""}
+          <button class="linkbtn" data-clean="${r.id}">记录清洗</button></div>
+      </div>`).join("") || `<p class="hint">暂无电站</p>`;
+    updateCleanSel();
+    // 位置
+    $("#locNow").textContent = wx.location ? `当前位置：${wx.location.name || ""}（${wx.location.lat}, ${wx.location.lon}）。所有电站默认使用这个位置，个别电站可在「电站管理」里单独填写经纬度。` : "尚未设置。";
+    $("#wxStatus").textContent = wx.error ? "最近一次失败：" + wx.error : "";
+    await loadMaint();
+  }
+
+  function updateCleanSel() {
+    const n = state.anaSel.size;
+    $("#cleanSelBtn").disabled = !n;
+    $("#cleanSelBtn").textContent = `记录清洗（已选 ${n} 座）`;
+  }
+
+  async function loadMaint() {
+    const rows = await api("/api/maintenance");
+    $("#maintTable").innerHTML = rows.length ? `<thead><tr><th>日期</th><th>电站</th><th>类型</th><th>备注</th><th></th></tr></thead><tbody>` +
+      rows.map(m => `<tr><td>${esc(m.day)}</td><td>${esc(m.station)}</td><td>${esc(m.kind)}</td><td>${esc(m.note)}</td>
+        <td><button class="btn small danger" data-delmaint="${m.id}">删除</button></td></tr>`).join("") + "</tbody>"
+      : `<tr><td class="hint">还没有记录。清洗后记录一下，平台会自动对比清洗前后的效率。</td></tr>`;
+  }
+
+  function openCleanDlg(ids) {
+    const dlg = $("#cleanDlg"), f = $("#cleanForm");
+    f.reset(); f.elements.day.value = ymd(new Date());
+    const names = ids.map(id => (state.stations.find(s => String(s.id) === String(id)) || {}).name).filter(Boolean);
+    $("#cleanTitle").textContent = names.length === 1 ? `记录：${names[0]}` : `记录 ${names.length} 座电站`;
+    dlg.onclose = guard(async () => {
+      if (dlg.returnValue !== "ok") return;
+      await api("/api/maintenance", { method: "POST", body: { station_ids: ids, day: f.elements.day.value, kind: f.elements.kind.value, note: f.elements.note.value } });
+      toast("已记录"); state.anaSel.clear(); await loadAnalysis();
+    });
+    dlg.showModal();
+  }
+
   // ---------- 微信通知 ----------
   const NOTIFY_HELP = {
     "": ["Token", "选择推送方式后，告警和日报会推送到微信。"],
@@ -525,7 +626,7 @@
 
   async function refreshAll() {
     await loadStations();
-    await Promise.all([loadSummary(), loadChart(), loadMonitor().catch(() => {})]);
+    await Promise.all([loadSummary(), loadChart(), loadMonitor().catch(() => {}), loadForecastStrip().catch(() => {})]);
     if ($("#view-alarms").classList.contains("active")) await loadAlarms();
     if ($("#view-entry").classList.contains("active")) await loadRecords();
   }
@@ -576,6 +677,46 @@
     });
     $("#notifyTest").onclick = notifySend("test");
     $("#notifyDaily").onclick = notifySend("daily");
+
+    $("#anaList").onclick = e => {
+      if (e.target.dataset.sel) {
+        e.target.checked ? state.anaSel.add(e.target.dataset.sel) : state.anaSel.delete(e.target.dataset.sel);
+        updateCleanSel();
+      }
+      if (e.target.dataset.clean) openCleanDlg([e.target.dataset.clean]);
+    };
+    $("#cleanSelBtn").onclick = () => openCleanDlg([...state.anaSel]);
+    $("#maintTable").onclick = guard(async e => {
+      if (!e.target.dataset.delmaint || !confirm("删除这条记录？")) return;
+      await api(`/api/maintenance/${e.target.dataset.delmaint}`, { method: "DELETE" });
+      await loadAnalysis();
+    });
+    const saveLoc = async (lat, lon, name) => {
+      await api("/api/weather/location", { method: "PUT", body: { lat, lon, name } });
+      toast("位置已保存，正在获取天气（首次需要拉取历史光照，约 1 分钟）");
+      $("#locResults").innerHTML = "";
+      await api("/api/weather/refresh", { method: "POST" }).catch(() => {});
+      await loadAnalysis();
+    };
+    $("#locSearchBtn").onclick = guard(async () => {
+      const rows = await api("/api/weather/geocode?q=" + encodeURIComponent($("#locQuery").value));
+      $("#locResults").innerHTML = rows.length ? rows.map(r => `<button class="btn" data-lat="${r.lat}" data-lon="${r.lon}" data-name="${esc(r.name)}">
+        ${esc(r.name)} <span class="hint">${esc(r.admin || "")} ${esc(r.country || "")}（${nf(r.lat, 2)}, ${nf(r.lon, 2)}）</span></button>`).join("")
+        : `<p class="hint">没有找到，可以换个地名，或手动填写经纬度</p>`;
+    });
+    $("#locResults").onclick = guard(async e => {
+      const b = e.target.closest("button[data-lat]"); if (!b) return;
+      await saveLoc(b.dataset.lat, b.dataset.lon, b.dataset.name);
+    });
+    $("#locSaveBtn").onclick = guard(async () => saveLoc($("#locLat").value, $("#locLon").value, "手动设置"));
+    $("#wxRefreshBtn").onclick = guard(async () => {
+      $("#wxRefreshBtn").disabled = true;
+      try {
+        const r = await api("/api/weather/refresh", { method: "POST" });
+        toast(r.message, !r.ok);
+        await loadAnalysis();
+      } finally { $("#wxRefreshBtn").disabled = false; }
+    });
 
     $("#monChips").onclick = e => {
       const b = e.target.closest(".chip"); if (!b) return;
