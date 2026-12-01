@@ -1,29 +1,28 @@
 """发电分析：发电损失估算、清洗 / 故障提醒、发电量预测。
 
-1. 效率指数（判断积灰和故障，不受天气影响）
-   每天每座电站的“单位容量发电量”（kWh/kWp）÷ 当天所有电站的中位数。
-   阴天、下雪时所有电站同时变低，指数不变；只有某座电站自己变差（积灰、组串故障、遮挡）时指数才下降。
-   - 基准：最近 60 天中、7 天以前的指数中位数（有清洗记录时从最近一次清洗开始算）
-   - 当前：最近 7 天的指数中位数
-   - 下降 ≥ 7%：建议清洗；下降 ≥ 25% 或一周内突降 ≥ 20%：疑似故障
-   - 损失电量 = 按基准水平应发电量 − 实际发电量
-   电站少于 3 座时，改用系统效率（PR）判断，需要天气数据。
+1. 积灰 / 故障判断（见 analyze() 说明）
+   电站倾角、朝向不同，冬夏相对表现差异大，所以每座电站优先“和自己往年同期比”：
+   相对效率 = 电站单位容量发电量 ÷ 当天参照电站的中位数（排除天气影响），
+   对比今年最近 7 天与往年同期（前后 15 天，最多 3 年）。下降 ≥ 8% 建议清洗，≥ 25% 或一周内突降 20% 疑似故障。
+   没有往年数据的电站与最近 30 天比较（阈值 12%），标记为参考性较低。
 
-2. 系统效率 PR = 发电量 ÷（装机容量 × 当天水平面辐照量）
-   用于发现“所有电站一起变差”（整体积灰、积雪），以及预测发电量。
+2. 系统效率 PR = 发电量 ÷（装机容量 × 当天水平面辐照量），用于发现所有电站一起积灰 / 积雪，以及预测发电量。
 
-3. 发电量预测 = 电站近 30 天 PR 中位数 × 装机容量 × 预报辐照量
+3. 发电量预测 = 电站近 30 天 PR 中位数 × 装机容量 × 预报辐照量（只预测几天，季节和倾角影响可以忽略）。
 """
 import statistics
 from datetime import date, timedelta
 
 from . import clock, db, weather
 
-WINDOW = 60
 CURRENT_DAYS = 7
-CLEAN_DROP = 0.07
+SHORT_BASE_DAYS = 30   # 没有往年数据时，与最近 30 天比较
+YOY_HALF = 15          # 往年同期：前后各 15 天
+MAX_YEARS = 3
+CLEAN_DROP = 0.08      # 与往年同期相比下降 8% 以上：建议清洗
+CLEAN_DROP_LOW_CONF = 0.12   # 只能与最近 30 天比较时，阈值放宽，减少季节变化造成的误报
 FAULT_DROP = 0.25
-SUDDEN_DROP = 0.20
+SUDDEN_DROP = 0.20     # 本周比上周突降 20%
 LOW_GHI = 0.3          # 辐照 < 0.3 kWh/m² 的日子误差太大，不参与 PR 计算
 MIN_FLEET = 3
 
@@ -41,128 +40,184 @@ def _days(start, end):
 
 
 def analyze(conn, today=None):
+    """每座电站的效率变化、清洗 / 故障建议和损失估算。
+
+    组件倾角、朝向不同的电站，冬夏的相对表现差别很大，所以优先“和自己往年同期比”：
+      相对效率 = 电站单位容量发电量 ÷ 当天参照电站的中位数（阴天、下雪对所有电站同时生效，比值不变）
+      基准     = 往年同期（前后各 15 天，最多 3 年）的相对效率中位数 —— 同一时节太阳高度相同，倾角影响抵消
+      当前     = 最近 7 天的相对效率中位数
+      参照电站只取“今年最近和往年同期都有数据”的电站，避免新增电站改变参照水平。
+    没有往年数据的电站，退回与最近 30 天比较，阈值放宽，并标记为“参考性较低”。
+    突发故障用“本周 vs 上周”判断，一周内季节变化可忽略。
+    """
     today = today or clock.today()
     end = today - timedelta(days=1)                 # 今天还没发完，不参与分析
-    start = today - timedelta(days=WINDOW)
+    recent = list(_days(end - timedelta(days=CURRENT_DAYS - 1), end))
+    prev_week = list(_days(end - timedelta(days=2 * CURRENT_DAYS - 1), end - timedelta(days=CURRENT_DAYS)))
+    short_base = list(_days(end - timedelta(days=CURRENT_DAYS + SHORT_BASE_DAYS - 1), end - timedelta(days=CURRENT_DAYS)))
+    last30 = list(_days(end - timedelta(days=29), end))
+    r0 = date.fromisoformat(recent[0])
+    yoy = {k: list(_days(r0 - timedelta(days=365 * k + YOY_HALF), end - timedelta(days=365 * k) + timedelta(days=YOY_HALF)))
+           for k in range(1, MAX_YEARS + 1)}
+    yoy_days = sorted({d for v in yoy.values() for d in v})
+    earliest = min([short_base[0], last30[0], prev_week[0]] + yoy_days)
+    wanted = sorted(set(recent + prev_week + short_base + last30 + yoy_days))
+
     stations = [dict(r) for r in conn.execute(
-        "SELECT id, name, capacity_kwp AS cap, price, goodwe_station_id FROM stations WHERE capacity_kwp > 0 ORDER BY id")]
-    gen = {}
-    for sid, day, kwh in conn.execute("SELECT station_id, day, kwh FROM generation WHERE day >= ? AND day <= ?",
-                                      (start.isoformat(), end.isoformat())):
-        gen[(sid, day)] = kwh
+        "SELECT id, name, capacity_kwp AS cap, price FROM stations WHERE capacity_kwp > 0 ORDER BY id")]
+    gen = {(sid, day): kwh for sid, day, kwh in conn.execute(
+        "SELECT station_id, day, kwh FROM generation WHERE day >= ? AND day <= ?", (earliest, end.isoformat()))}
     cleaned = {r[0]: r[1] for r in conn.execute(
         "SELECT station_id, MAX(day) FROM maintenance WHERE kind = '清洗' GROUP BY station_id")}
     locs = weather.station_locations(conn)
     ghi = {(r["loc"], r["day"]): r["ghi"] for r in conn.execute(
-        "SELECT loc, day, ghi FROM weather WHERE day >= ? AND day <= ? AND forecast = 0",
-        (start.isoformat(), end.isoformat()))}
+        "SELECT loc, day, ghi FROM weather WHERE day >= ? AND day <= ? AND forecast = 0", (earliest, end.isoformat()))}
 
-    days = list(_days(start, end))
-    # 每天全部电站的单位容量发电量中位数
-    ref = {}
-    for d in days:
-        ys = [gen[(s["id"], d)] / s["cap"] for s in stations if (s["id"], d) in gen]
-        ref[d] = statistics.median(ys) if len(ys) >= MIN_FLEET and statistics.median(ys) > 0.2 else None
-    fleet_ok = sum(1 for v in ref.values() if v) >= 14
+    def yld(s, d):
+        k = gen.get((s["id"], d))
+        return None if k is None else k / s["cap"]
+
+    def ref_for(group):
+        out = {}
+        for d in wanted:
+            ys = [y for y in (yld(s, d) for s in group) if y is not None]
+            m = statistics.median(ys) if len(ys) >= MIN_FLEET else None
+            out[d] = m if m and m > 0.2 else None
+        return out
+
+    def cover(s, dl):
+        return sum(1 for d in dl if (s["id"], d) in gen)
+
+    # 参照电站：最近和往年同期都有数据
+    common = [s for s in stations if cover(s, recent) >= 5 and any(cover(s, v) >= 20 for v in yoy.values())]
+    ref_c = ref_for(common) if len(common) >= MIN_FLEET else {}
+    ref_a = ref_for(stations)
+    fleet_ok = sum(1 for d in short_base + recent if ref_a.get(d)) >= 14
 
     def pr(s, d):
-        g = ghi.get((locs.get(s["id"]), d))
-        k = gen.get((s["id"], d))
-        if g is None or k is None or g < LOW_GHI:
-            return None
-        return k / (s["cap"] * g)
+        g, k = ghi.get((locs.get(s["id"]), d)), gen.get((s["id"], d))
+        return None if g is None or k is None or g < LOW_GHI else k / (s["cap"] * g)
 
-    def index(s, d):
-        if fleet_ok:
-            r, k = ref.get(d), gen.get((s["id"], d))
-            return None if r is None or k is None else (k / s["cap"]) / r
-        return pr(s, d)
+    def rel(ref):
+        def f(s, d):
+            r, y = ref.get(d), yld(s, d)
+            return None if r is None or y is None else y / r
+        return f
 
-    method = "fleet" if fleet_ok else ("pr" if ghi else None)
-    recent = list(_days(end - timedelta(days=CURRENT_DAYS - 1), end))
-    prev_week = list(_days(end - timedelta(days=2 * CURRENT_DAYS - 1), end - timedelta(days=CURRENT_DAYS)))
-    last30 = list(_days(end - timedelta(days=29), end))
-
-    rows = []
+    rows, methods = [], set()
+    common_ids = {s["id"] for s in common}
     for s in stations:
         r = {"id": s["id"], "name": s["name"], "capacity_kwp": s["cap"], "price": s["price"] or 0,
-             "last_clean": cleaned.get(s["id"]), "base": None, "current": None, "drop": None,
-             "advice": "insufficient", "advice_label": "数据不足", "loss_kwh_30": 0.0, "loss_yuan_30": 0.0,
-             "loss_kwh_day": 0.0, "pr": None, "clean_gain": None}
-        if method:
-            lc = cleaned.get(s["id"])
-            base_days = [d for d in days if d < recent[0] and (not lc or d > lc)]
-            base_vals = [index(s, d) for d in base_days]
-            cur_vals = [index(s, d) for d in recent if not lc or d > lc]
-            base, cur = _median(base_vals), _median(cur_vals)
-            prev = _median([index(s, d) for d in prev_week])
-            if lc and (base is None or sum(v is not None for v in base_vals) < 10):
-                # 清洗后数据还少：以清洗前作为基准，同时看清洗效果
-                before = _median([index(s, d) for d in days if d < lc][-14:])
-                after = _median([index(s, d) for d in days if d > lc])
-                if before and after:
+             "last_clean": cleaned.get(s["id"]), "base": None, "current": None, "drop": None, "method": None,
+             "low_confidence": False, "advice": "insufficient", "advice_label": "数据不足",
+             "loss_kwh_30": 0.0, "loss_yuan_30": 0.0, "loss_kwh_day": 0.0, "pr": None, "clean_gain": None}
+        lc = cleaned.get(s["id"])
+        cur_days = [d for d in recent if not lc or d > lc]
+
+        # 选择对比方式
+        choice = None
+        if s["id"] in common_ids and ref_c:
+            idx, ref = rel(ref_c), ref_c
+            base_vals = [idx(s, d) for d in yoy_days]
+            if sum(v is not None for v in base_vals) >= 15:
+                choice = ("yoy", idx, ref, _median(base_vals))
+        if not choice and fleet_ok:
+            idx, ref = rel(ref_a), ref_a
+            base_vals = [idx(s, d) for d in short_base if not lc or d > lc]
+            if sum(v is not None for v in base_vals) < 10:   # 刚清洗过：用清洗前作基准，观察清洗效果
+                base_vals = [idx(s, d) for d in short_base]
+            if sum(v is not None for v in base_vals) >= 10:
+                choice = ("recent", idx, ref, _median(base_vals))
+        if not choice and ghi:
+            base_vals = [pr(s, d) for d in yoy_days]
+            if sum(v is not None for v in base_vals) >= 15:
+                choice = ("pr_yoy", pr, None, _median(base_vals))
+            else:
+                base_vals = [pr(s, d) for d in short_base if not lc or d > lc]
+                if sum(v is not None for v in base_vals) >= 10:
+                    choice = ("pr_recent", pr, None, _median(base_vals))
+
+        if choice:
+            method, idx, ref, base = choice
+            methods.add(method)
+            r["method"] = method
+            r["low_confidence"] = method in ("recent", "pr_recent")
+            cur_vals = [idx(s, d) for d in cur_days]
+            cur = _median(cur_vals)
+            prev = _median([idx(s, d) for d in prev_week if not lc or d > lc])
+            # 清洗效果：清洗前后各最多 14 天
+            if lc:
+                before = _median([idx(s, d) for d in wanted if d < lc][-14:])
+                after_vals = [idx(s, d) for d in wanted if d > lc][:14]
+                after = _median(after_vals)
+                if before and after and sum(v is not None for v in after_vals) >= 3:
                     r["clean_gain"] = round(after / before - 1, 3)
+            if lc and sum(v is not None for v in cur_vals) < 4:
                 r["advice"], r["advice_label"] = "observe", "清洗后观察中"
-            elif base and cur is not None and sum(v is not None for v in base_vals) >= 10 \
-                    and sum(v is not None for v in cur_vals) >= 4:
+            elif base and cur is not None and sum(v is not None for v in cur_vals) >= 4:
                 drop = 1 - cur / base
                 r.update(base=round(base, 3), current=round(cur, 3), drop=round(drop, 3))
-                sudden = prev is not None and prev >= base * 0.95 and drop >= SUDDEN_DROP
+                sudden = prev is not None and prev > 0 and 1 - cur / prev >= SUDDEN_DROP
+                clean_th = CLEAN_DROP_LOW_CONF if r["low_confidence"] else CLEAN_DROP
                 if drop >= FAULT_DROP or sudden:
                     r["advice"], r["advice_label"] = "fault", "疑似故障"
-                elif drop >= CLEAN_DROP:
+                elif drop >= clean_th:
                     r["advice"], r["advice_label"] = "clean", "建议清洗"
                 else:
                     r["advice"], r["advice_label"] = "ok", "正常"
-                # 损失：按基准水平应发电量 − 实际
-                exp = act = 0.0
-                for d in last30:
-                    k = gen.get((s["id"], d))
-                    if k is None:
-                        continue
-                    if fleet_ok and ref.get(d):
-                        exp += base * ref[d] * s["cap"]
-                        act += k
-                    elif not fleet_ok:
-                        g = ghi.get((locs.get(s["id"]), d))
-                        if g and g >= LOW_GHI:
-                            exp += base * s["cap"] * g
-                            act += k
-                loss = max(0.0, exp - act) if r["advice"] != "ok" else 0.0
-                r["loss_kwh_30"] = round(loss, 1)
-                r["loss_yuan_30"] = round(loss * r["price"], 2)
-                if r["advice"] != "ok":
-                    unit = _median([ref.get(d) for d in recent]) if fleet_ok else \
+                if r["advice"] in ("fault", "clean"):
+                    exp = act = 0.0
+                    for d in last30:
+                        k = gen.get((s["id"], d))
+                        if k is None:
+                            continue
+                        if ref is not None:
+                            if ref.get(d):
+                                exp += base * ref[d] * s["cap"]
+                                act += k
+                        else:
+                            g = ghi.get((locs.get(s["id"]), d))
+                            if g and g >= LOW_GHI:
+                                exp += base * s["cap"] * g
+                                act += k
+                    loss = max(0.0, exp - act)
+                    r["loss_kwh_30"] = round(loss, 1)
+                    r["loss_yuan_30"] = round(loss * r["price"], 2)
+                    unit = _median([ref.get(d) for d in recent]) if ref is not None else \
                         _median([ghi.get((locs.get(s["id"]), d)) for d in recent])
                     if unit:
                         r["loss_kwh_day"] = round(max(0.0, base - cur) * unit * s["cap"], 1)
-            if lc and r["clean_gain"] is None:
-                before = _median([index(s, d) for d in days if d < lc][-14:])
-                after = _median([index(s, d) for d in days if d > lc])
-                if before and after and sum(1 for d in days if d > lc and index(s, d) is not None) >= 3:
-                    r["clean_gain"] = round(after / before - 1, 3)
-        r["pr"] = _median([pr(s, d) for d in last30])
-        if r["pr"] is not None:
-            r["pr"] = round(r["pr"], 3)
+        p = _median([pr(s, d) for d in last30])
+        r["pr"] = round(p, 3) if p is not None else None
         rows.append(r)
 
-    # 整体效率（PR）变化：发现全部电站一起积灰 / 积雪
+    # 整体系统效率：最近一周 vs 往年同期（发现全部电站一起积灰 / 积雪）
     fleet_pr = None
-    pr_base = _median([_median([pr(s, d) for s in stations]) for d in days if d < recent[0]])
     pr_cur = _median([_median([pr(s, d) for s in stations]) for d in recent])
+    pr_base = _median([_median([pr(s, d) for s in stations]) for d in yoy_days])
+    basis = "yoy"
+    if pr_base is None:
+        pr_base = _median([_median([pr(s, d) for s in stations]) for d in short_base])
+        basis = "recent"
     if pr_base and pr_cur:
-        fleet_pr = {"base": round(pr_base, 3), "current": round(pr_cur, 3), "drop": round(1 - pr_cur / pr_base, 3)}
+        fleet_pr = {"base": round(pr_base, 3), "current": round(pr_cur, 3),
+                    "drop": round(1 - pr_cur / pr_base, 3), "basis": basis}
 
     order = {"fault": 0, "clean": 1, "observe": 2, "ok": 3, "insufficient": 4}
     rows.sort(key=lambda r: (order[r["advice"]], -r["loss_kwh_30"]))
+    method = "yoy" if "yoy" in methods else ("fleet" if "recent" in methods else
+                                             ("pr" if methods else None))
     return {
-        "date": today.isoformat(), "method": method, "fleet_pr": fleet_pr, "stations": rows,
+        "date": today.isoformat(), "method": method, "methods": sorted(methods), "fleet_pr": fleet_pr,
+        "stations": rows,
         "summary": {
             "loss_kwh_30": round(sum(r["loss_kwh_30"] for r in rows), 1),
             "loss_yuan_30": round(sum(r["loss_yuan_30"] for r in rows), 2),
             "loss_kwh_day": round(sum(r["loss_kwh_day"] for r in rows), 1),
             "clean": sum(1 for r in rows if r["advice"] == "clean"),
             "fault": sum(1 for r in rows if r["advice"] == "fault"),
+            "yoy": sum(1 for r in rows if r["method"] in ("yoy", "pr_yoy")),
+            "low_confidence": sum(1 for r in rows if r["low_confidence"]),
         },
     }
 

@@ -501,24 +501,29 @@
     $("#lossKpis").innerHTML =
       `<div class="kpi"><div class="label">近 30 天估算损失</div><div class="value">${energy(s.loss_kwh_30)[0]}<small>${energy(s.loss_kwh_30)[1]}</small></div><div class="sub">约 ¥${nf(s.loss_yuan_30, 0)}</div></div>` +
       `<div class="kpi"><div class="label">当前每天少发</div><div class="value">${nf(s.loss_kwh_day, 0)}<small>kWh</small></div><div class="sub">约 ¥${nf(perf.stations.reduce((t, r) => t + r.loss_kwh_day * r.price, 0), 0)}/天</div></div>` +
-      `<div class="kpi"><div class="label">建议清洗</div><div class="value">${s.clean}<small>座</small></div><div class="sub">效率比基准下降 7% 以上</div></div>` +
+      `<div class="kpi"><div class="label">建议清洗</div><div class="value">${s.clean}<small>座</small></div><div class="sub">比往年同期下降 8% 以上</div></div>` +
       `<div class="kpi"><div class="label">疑似故障</div><div class="value">${s.fault}<small>座</small></div><div class="sub">下降 25% 以上或一周内突降</div></div>`;
     const fp = perf.fleet_pr;
     $("#fleetBanner").classList.toggle("hidden", !(fp && fp.drop >= 0.08));
     if (fp && fp.drop >= 0.08) $("#fleetBanner").innerHTML = `⚠️ 所有电站的整体系统效率最近一周比之前下降了 <b>${pct(fp.drop)}</b>（扣除天气影响后），可能是整体积灰或积雪覆盖，建议安排巡查。`;
-    $("#anaHint").textContent = perf.method === "fleet"
-      ? "效率指数 = 电站单位容量发电量 ÷ 当天所有电站的中位数，不受阴天、下雪影响。基准为最近 60 天（或上次清洗以来）的水平，当前为最近 7 天。"
-      : perf.method === "pr" ? "电站较少，按系统效率（扣除天气影响）判断。" : "需要至少 3 座电站的连续发电数据，或设置电站位置获取光照数据后才能分析。";
+    const sm2 = perf.summary;
+    $("#anaHint").textContent = perf.method
+      ? `相对效率 = 电站单位容量发电量 ÷ 当天同类电站的中位数（排除阴天、下雪影响）。因为各电站倾角、朝向不同，冬夏表现差异大，` +
+        `所以每座电站都和“自己往年同期”比较（今年最近 7 天 vs 往年同期前后半个月）。${sm2.yoy} 座电站有往年同期数据` +
+        (sm2.low_confidence ? `；${sm2.low_confidence} 座没有往年数据，只能与最近 30 天比较，参考性较低。` : "。")
+      : "需要至少 3 座电站的连续发电数据，或设置电站位置获取光照数据后才能分析。";
     $("#anaList").innerHTML = perf.stations.map(r => `<div class="mon-card ana-card">
         <input type="checkbox" class="sel" data-sel="${r.id}" ${state.anaSel.has(String(r.id)) ? "checked" : ""} aria-label="选择 ${esc(r.name)}">
         <div class="top"><span class="st adv-${r.advice}">${ADV[r.advice]}</span><span class="name">${esc(r.name)}</span></div>
         <div class="grid">
-          <div><div class="k">效率变化</div><div class="v">${r.drop == null ? "—" : (r.drop > 0 ? "▼ " : "▲ ") + pct(Math.abs(r.drop))}</div></div>
+          <div><div class="k">${r.method === "yoy" || r.method === "pr_yoy" ? "比往年同期" : "比近 30 天"}</div><div class="v">${r.drop == null ? "—" : (r.drop > 0 ? "▼ " : "▲ ") + pct(Math.abs(r.drop))}</div></div>
           <div><div class="k">每天少发</div><div class="v">${r.loss_kwh_day ? nf(r.loss_kwh_day, 1) + " kWh" : "—"}</div></div>
           <div><div class="k">近30天损失</div><div class="v">${r.loss_kwh_30 ? "¥" + nf(r.loss_yuan_30, 0) : "—"}</div></div>
           <div><div class="k">系统效率 PR</div><div class="v">${r.pr == null ? "—" : pct(r.pr)}</div></div>
         </div>
-        <div class="foot"><span>${nf(r.capacity_kwp, 2)} kWp</span>${r.last_clean ? `<span>上次清洗 ${esc(r.last_clean)}</span>` : "<span>无清洗记录</span>"}
+        <div class="foot"><span>${nf(r.capacity_kwp, 2)} kWp</span>
+          ${r.current != null && (r.method === "yoy" || r.method === "recent") ? `<span>相对同类 ${pct(r.current)}（${r.method === "yoy" ? "往年同期" : "近 30 天"} ${pct(r.base)}）</span>` : ""}
+          ${r.low_confidence ? `<span class="tag" style="color:var(--muted)">无往年数据·参考性较低</span>` : ""}${r.last_clean ? `<span>上次清洗 ${esc(r.last_clean)}</span>` : "<span>无清洗记录</span>"}
           ${r.clean_gain != null ? `<span>清洗后效率 ${r.clean_gain >= 0 ? "提升" : "下降"} ${pct(Math.abs(r.clean_gain))}</span>` : ""}
           ${r.loss_kwh_30 ? `<span>近30天少发 ${energyStr(r.loss_kwh_30)}</span>` : ""}
           <button class="linkbtn" data-clean="${r.id}">记录清洗</button></div>
